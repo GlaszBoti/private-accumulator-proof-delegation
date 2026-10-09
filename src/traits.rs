@@ -28,6 +28,10 @@ pub trait Group: Clone + Debug {
     /// Exponentiation: base^exponent (derived operation)
     fn exp(&self, base: &Self::Element, exponent: &Self::Exponent) -> Self::Element;
 
+    fn exp_with_trapdoor(&self, base: &Self::Element, exponent: &Self::Exponent) -> Self::Element {
+        self.exp(base, exponent)
+    }
+
     /// Identity element for exponents (usually 1)
     fn exp_id() -> Self::Exponent;
 

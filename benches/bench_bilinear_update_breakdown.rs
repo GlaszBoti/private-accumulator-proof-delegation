@@ -480,7 +480,6 @@ fn benchmark_mem_update_breakdown(c: &mut Criterion) {
 
     let ctx = prepare_rsa_mem_context();
     let nizk = NIZK::setup(&ctx.acc_after_update.group);
-    let g = ctx.acc_after_update.group.g();
 
     rsa_group.bench_function("full_update", |b| {
         b.iter_batched(
@@ -499,30 +498,27 @@ fn benchmark_mem_update_breakdown(c: &mut Criterion) {
 
     rsa_group.bench_function("nizk_proving", |b| {
         b.iter(|| {
-            let pi1 = nizk.prove_dleq(
+            let pi = nizk.prove_dleq(
                 &ctx.blinded_proof,
                 &ctx.a,
                 &ctx.acc_t,
                 &ctx.acc_t_prime,
                 &ctx.delta,
             );
-            let pi2 = nizk.prove_dleq(&g, &ctx.b, &ctx.blinded_proof, &ctx.a, &ctx.delta);
-            let _ = black_box((pi1, pi2));
+            let _ = black_box(pi);
         });
     });
 
     rsa_group.bench_function("hashing_fs", |b| {
         b.iter(|| {
-            let c1 = nizk.dleq_challenge(
+            let c = nizk.dleq_challenge(
                 &ctx.blinded_proof,
                 &ctx.a,
                 &ctx.acc_t,
                 &ctx.acc_t_prime,
-                &ctx.a,
-                &ctx.acc_t_prime,
+                &ctx.b,
             );
-            let c2 = nizk.dleq_challenge(&g, &ctx.b, &ctx.blinded_proof, &ctx.a, &ctx.b, &ctx.a);
-            let _ = black_box((c1, c2));
+            let _ = black_box(c);
         });
     });
 
@@ -545,7 +541,6 @@ fn benchmark_mem_update_breakdown(c: &mut Criterion) {
 
         let ctx = prepare_class_mem_context();
         let nizk = NIZK::setup(&ctx.acc_after_update.group);
-        let g = ctx.acc_after_update.group.g();
 
         class_group.bench_function("full_update", |b| {
             b.iter_batched(
@@ -563,31 +558,27 @@ fn benchmark_mem_update_breakdown(c: &mut Criterion) {
 
         class_group.bench_function("nizk_proving", |b| {
             b.iter(|| {
-                let pi1 = nizk.prove_dleq(
+                let pi = nizk.prove_dleq(
                     &ctx.blinded_proof,
                     &ctx.a,
                     &ctx.acc_t,
                     &ctx.acc_t_prime,
                     &ctx.delta,
                 );
-                let pi2 = nizk.prove_dleq(&g, &ctx.b, &ctx.blinded_proof, &ctx.a, &ctx.delta);
-                let _ = black_box((pi1, pi2));
+                let _ = black_box(pi);
             });
         });
 
         class_group.bench_function("hashing_fs", |b| {
             b.iter(|| {
-                let c1 = nizk.dleq_challenge(
+                let c = nizk.dleq_challenge(
                     &ctx.blinded_proof,
                     &ctx.a,
                     &ctx.acc_t,
                     &ctx.acc_t_prime,
-                    &ctx.a,
-                    &ctx.acc_t_prime,
+                    &ctx.b,
                 );
-                let c2 =
-                    nizk.dleq_challenge(&g, &ctx.b, &ctx.blinded_proof, &ctx.a, &ctx.b, &ctx.a);
-                let _ = black_box((c1, c2));
+                let _ = black_box(c);
             });
         });
 

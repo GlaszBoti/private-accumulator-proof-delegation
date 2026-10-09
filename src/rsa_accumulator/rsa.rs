@@ -84,7 +84,7 @@ impl RsaAccumulator<RsaGroup> {
                 let x_mod_inv = element
                     .modinv(o)
                     .expect("modinv exists because element is coprime with the group order");
-                self.acc = self.group.exp(&self.acc, &x_mod_inv);
+                self.acc = self.group.exp_with_trapdoor(&self.acc, &x_mod_inv);
             } else {
                 let product = self.calculate_product();
                 self.acc = self.group.exp(&self.group.g(), &product);
@@ -107,7 +107,7 @@ impl RsaAccumulator<RsaGroup> {
             let x_mod_inv = element
                 .modinv(o)
                 .expect("modinv exists because element is coprime with the group order");
-            self.group.exp(&self.acc, &x_mod_inv)
+            self.group.exp_with_trapdoor(&self.acc, &x_mod_inv)
         } else {
             let product = self.set.iter().filter(|&e| e != element).product();
             self.group.exp(&self.group.g(), &product)
@@ -142,7 +142,7 @@ impl RsaAccumulator<RsaGroup> {
                 .mod_floor(&totient_int)
                 .to_biguint()
                 .expect("mod_floor output is non-negative");
-            (a_mod, self.group.exp(&self.group.g(), &b_mod))
+            (a_mod, self.group.exp_with_trapdoor(&self.group.g(), &b_mod))
         } else {
             (a, self.group.signed_exp(&self.group.g(), &b))
         };
@@ -172,12 +172,12 @@ impl RsaAccumulator<RsaGroup> {
         }
 
         let acc_t_prime = &self.acc;
-        let a = self.group.exp(blinded_proof, &delta_uint);
+        let a = self.group.exp_with_trapdoor(blinded_proof, &delta_uint);
         let g = self.group.g();
-        let b = self.group.exp(&g, &delta_uint);
+        let b = self.group.exp_with_trapdoor(&g, &delta_uint);
 
         let nizk = NIZK::setup(&self.group);
-        let pi1 = NIZK::prove_dleq_with_commitment(
+        let pi = NIZK::prove_dleq_with_commitment(
             &nizk,
             blinded_proof,
             &a,
@@ -186,22 +186,12 @@ impl RsaAccumulator<RsaGroup> {
             &delta_uint,
             b.clone(),
         );
-        let pi2 = NIZK::prove_dleq_with_commitment(
-            &nizk,
-            &g,
-            &b,
-            blinded_proof,
-            &a,
-            &delta_uint,
-            b.clone(),
-        );
 
         let upd_blinded_proof = (a, b);
-        let aux = (pi1, pi2);
-        Ok((upd_blinded_proof, aux, self.acc.clone()))
+        Ok((upd_blinded_proof, pi, self.acc.clone()))
     }
 
-    /// Verifies that a blinded membership proof was correctly updated using NIZK proofs.
+    /// Verifies that a blinded membership proof was correctly updated using a NIZK proof.
     pub fn ver_blind_mem_proof_upd_raw(
         &self,
         acc_t: &BigUint,
@@ -209,18 +199,12 @@ impl RsaAccumulator<RsaGroup> {
         upd_blinded_proof: &(BigUint, BigUint),
         aux: &Aux,
     ) -> bool {
-        let pi1 = &aux.0;
-        let pi2 = &aux.1;
-
         let a = &upd_blinded_proof.0;
         let b = &upd_blinded_proof.1;
         let nizk = NIZK::setup(&self.group);
         let acc_t_prime = &self.acc;
-        let g = self.group.g();
 
-        let d1 = NIZK::verify_dleq(&nizk, blinded_proof, a, acc_t, acc_t_prime, pi1);
-        let d2 = NIZK::verify_dleq(&nizk, &g, b, blinded_proof, a, pi2);
-        d1 && d2
+        aux.3 == *b && NIZK::verify_dleq(&nizk, blinded_proof, a, acc_t, acc_t_prime, aux)
     }
 
     /// Creates a blinded non-membership proof for an element not in the accumulator.
@@ -269,11 +253,39 @@ impl RsaAccumulator<RsaGroup> {
                 .mod_floor(&totient_int)
                 .to_biguint()
                 .expect("mod_floor output is non-negative");
-            (a_mod, self.group.exp(&self.group.g(), &b_mod))
+            (a_mod, self.group.exp_with_trapdoor(&self.group.g(), &b_mod))
         } else {
             (a, self.group.signed_exp(&self.group.g(), &b))
         };
         Ok(proof)
+    }
+
+    pub fn blind_non_mem_proof_upd_incremental_raw(
+        &self,
+        acc_t: &BigUint,
+        blinded_non_mem_proof: &BigUint,
+        upd_blinded_non_mem_proof: &(BigInt, BigUint),
+        delta: &BigInt,
+    ) -> AccumulatorResult<(BigInt, BigUint)> {
+        let blinded_int = BigInt::from(blinded_non_mem_proof.clone());
+        let ExtendedGcd {
+            gcd,
+            x: alpha,
+            y: beta,
+        } = Integer::extended_gcd(delta, &blinded_int);
+        if gcd != BigInt::one() {
+            return Err(AccumulatorError::NotCoprime);
+        }
+
+        let (a, b) = upd_blinded_non_mem_proof;
+        let (s, a_new) = (a * &alpha).div_mod_floor(&blinded_int);
+        let b_new = self.group.mul(
+            &self
+                .group
+                .mul(b, &self.group.signed_exp(acc_t, &(a * &beta))),
+            &self.group.signed_exp(&self.acc, &s),
+        );
+        Ok((a_new, b_new))
     }
 
     /// Verifies that a blinded non-membership proof was correctly updated.
@@ -664,6 +676,78 @@ mod trapdoorless_tests {
     use super::*;
     use crate::groups::rsa_group::RsaGroup;
     use num_bigint::BigUint;
+
+    #[test]
+    fn test_blind_non_mem_proof_upd_incremental() {
+        for mut acc in [
+            RsaAccumulator::<RsaGroup>::setup(),
+            RsaAccumulator::<RsaGroup>::setup_trapdoorless(),
+        ] {
+            for i in 2..5 {
+                acc.add_raw(&BigUint::from(i as usize));
+            }
+            let non_member = BigUint::from(7usize);
+            let (blinded, st) = acc.blind_non_mem_proof_raw(&non_member);
+            let full = BigInt::from(acc.calculate_product_unreduced());
+            let mut witness = acc.blind_non_mem_proof_upd_raw(&blinded, &full).unwrap();
+
+            for batch in [10..12, 20..25] {
+                let acc_t = acc.acc.clone();
+                let delta = batch
+                    .map(|i| acc.add_raw(&BigUint::from(i as usize)))
+                    .fold(BigUint::one(), |d, e| d * e);
+                witness = acc
+                    .blind_non_mem_proof_upd_incremental_raw(
+                        &acc_t,
+                        &blinded,
+                        &witness,
+                        &BigInt::from(delta),
+                    )
+                    .unwrap();
+                assert!(acc.ver_blind_non_mem_proof_upd_raw(&acc.acc, &blinded, &witness));
+            }
+
+            let proof = acc.unblind_non_mem_proof_raw(&st, &witness);
+            assert!(acc.non_mem_ver_raw(&proof, &non_member));
+            assert_eq!(
+                acc.blind_non_mem_proof_upd_incremental_raw(
+                    &acc.acc,
+                    &blinded,
+                    &witness,
+                    &BigInt::from(7u32 * 11),
+                ),
+                Err(AccumulatorError::NotCoprime)
+            );
+        }
+    }
+
+    #[test]
+    fn test_ver_blind_mem_proof_upd_rejects_tampering() {
+        let mut acc = RsaAccumulator::<RsaGroup>::setup_trapdoorless();
+        let ep = acc.add_raw(&BigUint::from(200003u32));
+        let acct = acc.acc.clone();
+        let proof = acc.mem_proof_create_raw(&ep).unwrap();
+        let blinded_proof = acc.blind_mem_proof_raw(&proof).0;
+        let delta = [65537u32, 100003u32]
+            .iter()
+            .map(|e| acc.add_raw(&BigUint::from(*e)))
+            .fold(BigUint::one(), |d, e| d * e);
+        let ((a, b), pi, _) = acc
+            .blind_mem_proof_upd_raw(&acct, &blinded_proof, &delta.to_bigint().unwrap())
+            .unwrap();
+        let g = acc.group.g();
+        let ver = |a: &BigUint, b: &BigUint, pi: &Aux| {
+            acc.ver_blind_mem_proof_upd_raw(&acct, &blinded_proof, &(a.clone(), b.clone()), pi)
+        };
+        assert!(ver(&a, &b, &pi));
+
+        let bad_b = acc.group.mul(&b, &g);
+        assert!(!ver(&a, &bad_b, &pi));
+        let mut pi_bad_b = pi.clone();
+        pi_bad_b.3 = bad_b.clone();
+        assert!(!ver(&a, &bad_b, &pi_bad_b));
+        assert!(!ver(&acc.group.mul(&a, &g), &b, &pi));
+    }
 
     #[test]
     fn test_acc_add_del_no_change() {

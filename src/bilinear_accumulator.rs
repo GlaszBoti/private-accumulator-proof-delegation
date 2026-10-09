@@ -100,14 +100,24 @@ impl<E: Pairing> BilinearAccumulator<E> {
         if self.elements.contains(&element) {
             return false;
         }
-        let factor = DensePolynomial::from_coefficients_vec(vec![
-            -element.to_owned(),
-            E::ScalarField::one(),
-        ]);
-        self.poly = &self.poly * &factor;
+        Self::mul_by_x_minus_c(&mut self.poly, element);
         self.acc = self.kzg_com(None, &self.poly);
         self.elements.insert(element.to_owned());
         true
+    }
+
+    pub fn add_batch_raw(&mut self, elements: &[E::ScalarField]) -> usize {
+        let mut added = 0;
+        for element in elements {
+            if self.elements.insert(*element) {
+                Self::mul_by_x_minus_c(&mut self.poly, element);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.acc = self.kzg_com(None, &self.poly);
+        }
+        added
     }
 
     pub fn del_raw(&mut self, element: E::ScalarField) -> bool {
@@ -150,11 +160,8 @@ impl<E: Pairing> BilinearAccumulator<E> {
         let g2 = self.group.crs_g2[0];
         let g2_tau = self.group.crs_g2[1];
 
-        let g2_tau_minus_s = (g2_tau.into_group() - g2.into_group() * element).into_affine();
-
-        let lhs = E::pairing(proof.pi, g2_tau_minus_s);
-        let rhs = E::pairing(self.acc, g2);
-        lhs == rhs
+        let rest = -(self.acc.into_group() + proof.pi * element);
+        E::multi_pairing([proof.pi, rest.into_affine()], [g2_tau, g2]).is_zero()
     }
 
     pub fn non_mem_ver_raw(&self, proof: &NonMembershipProof<E>, element: E::ScalarField) -> bool {
@@ -162,13 +169,8 @@ impl<E: Pairing> BilinearAccumulator<E> {
         let g2 = self.group.crs_g2[0];
         let g2_tau = self.group.crs_g2[1];
 
-        let g2_tau_minus_s = (g2_tau.into_group() - g2.into_group() * element).into_affine();
-
-        let y_g1 = (g1.into_group() * proof.y).into_affine();
-
-        let lhs = E::multi_pairing([proof.b, y_g1], [g2_tau_minus_s, g2]);
-        let rhs = E::pairing(self.acc, g2);
-        lhs == rhs
+        let rest = g1 * proof.y - proof.b * element - self.acc.into_group();
+        E::multi_pairing([proof.b, rest.into_affine()], [g2_tau, g2]).is_zero()
     }
 
     pub fn blind_mem_proof_raw<R: Rng>(
@@ -186,6 +188,27 @@ impl<E: Pairing> BilinearAccumulator<E> {
             crs_prime.push(self.kzg_com(None, &r_xi_q));
         }
         Some((crs_prime, r))
+    }
+
+    /// Same output as [`Self::blind_mem_proof_raw`], given `shifts[j] = [tau^j s(tau)]_1` for `s = (X - element) q`.
+    pub fn blind_mem_proof_from_shifts_raw<R: Rng>(
+        rng: &mut R,
+        pi: &E::G1Affine,
+        element: &E::ScalarField,
+        shifts: &[E::G1Affine],
+        k: usize,
+    ) -> Option<(Vec<E::G1Affine>, E::ScalarField)> {
+        if shifts.len() < k {
+            return None;
+        }
+        let r = E::ScalarField::rand(rng);
+        let mut crs_prime: Vec<E::G1> = Vec::with_capacity(k + 1);
+        crs_prime.push(*pi * r);
+        for i in 1..=k {
+            let next = shifts[i - 1] * r + crs_prime[i - 1] * *element;
+            crs_prime.push(next);
+        }
+        Some((E::G1::normalize_batch(&crs_prime), r))
     }
 
     pub fn blind_mem_proof_upd_raw(
@@ -384,18 +407,19 @@ impl<E: Pairing> BilinearAccumulator<E> {
         let g2_tau_minus_sn_plus_one =
             (g2_tau.into_group() - g2_sn_plus_one.into_group()).into_affine();
 
-        let acc_update_ok =
-            E::pairing(acc_t, g2_tau_minus_sn_plus_one) == E::pairing(acc_t_prime, g2);
+        // e(acc_t, [tau - s_{n+1}]_2) == e(acc_t', g2)
+        let acc_update_ok = E::multi_pairing(
+            [*acc_t, (-acc_t_prime.into_group()).into_affine()],
+            [g2_tau_minus_sn_plus_one, g2],
+        )
+        .is_zero();
         if !acc_update_ok {
             return false;
         }
 
-        let lhs = E::multi_pairing(
-            [q_prime.to_owned(), crs_prime.0],
-            [g2, g2_sn_plus_one.to_owned()],
-        );
-        let rhs = E::pairing(crs_prime.1, g2);
-        lhs == rhs
+        // e(q', g2) * e(crs'_0, [s_{n+1}]_2) == e(crs'_1, g2)
+        let q_minus_crs1 = (q_prime.into_group() - crs_prime.1.into_group()).into_affine();
+        E::multi_pairing([q_minus_crs1, crs_prime.0], [g2, *g2_sn_plus_one]).is_zero()
     }
 
     pub fn unblind_non_mem_proof_raw(
@@ -435,6 +459,15 @@ impl<E: Pairing> BilinearAccumulator<E> {
 
         let (com, _) = KZG10::commit(&powers, poly, None, None).expect("Commitment failed");
         com.0
+    }
+
+    fn mul_by_x_minus_c(poly: &mut DensePolynomial<E::ScalarField>, c: &E::ScalarField) {
+        let coeffs = &mut poly.coeffs;
+        coeffs.push(E::ScalarField::zero());
+        for i in (1..coeffs.len()).rev() {
+            coeffs[i] = coeffs[i - 1] - *c * coeffs[i];
+        }
+        coeffs[0] = -*c * coeffs[0];
     }
 
     fn syn_div(
@@ -571,14 +604,10 @@ where
         Self::MembershipUpdateAux,
         <Self::Group as Group>::Element,
     )> {
-        let q_star = delta.iter().fold(
-            DensePolynomial::from_coefficients_vec(vec![E::ScalarField::one()]),
-            |acc, xi| {
-                let factor =
-                    DensePolynomial::from_coefficients_vec(vec![-*xi, E::ScalarField::one()]);
-                &acc * &factor
-            },
-        );
+        let mut q_star = DensePolynomial::from_coefficients_vec(vec![E::ScalarField::one()]);
+        for xi in delta {
+            Self::mul_by_x_minus_c(&mut q_star, xi);
+        }
         let powers_acc_t = self.shift_com(&blinded_proof.poly_s, q_star.coeffs().len());
         let (pi_prime, poe_eq_proof) = BilinearAccumulator::<E>::blind_mem_proof_upd_raw(
             self,
@@ -900,6 +929,101 @@ mod tests {
         assert!(
             acc.non_mem_ver_raw(&updated_proof, non_member),
             "updated should verify"
+        );
+    }
+
+    #[test]
+    fn verifiers_reject_tampered_inputs() {
+        use ark_bls12_381::Fr;
+        use ark_std::test_rng;
+        let mut acc = BilinearAccumulator::<Bls12_381>::setup(&mut test_rng(), 16);
+        let elements: Vec<Fr> = (1u64..=4).map(Fr::from).collect();
+        for e in &elements {
+            acc.add_raw(e);
+        }
+        let g1 = acc.group.crs_g1[0];
+
+        let mem = acc.mem_proof_create_raw(elements[2]).unwrap();
+        assert!(!acc.mem_ver_raw(&mem, elements[1]));
+        let bad_mem = MembershipProof {
+            pi: (mem.pi.into_group() + g1).into_affine(),
+        };
+        assert!(!acc.mem_ver_raw(&bad_mem, elements[2]));
+
+        let non_member = Fr::from(666u64);
+        let non_mem = acc.non_mem_proof_create_raw(non_member).unwrap();
+        assert!(!acc.non_mem_ver_raw(&non_mem, Fr::from(667u64)));
+        let bad_non_mem = NonMembershipProof {
+            y: non_mem.y + Fr::one(),
+            b: non_mem.b,
+        };
+        assert!(!acc.non_mem_ver_raw(&bad_non_mem, non_member));
+
+        let (blinded, _r) = acc.blind_non_mem_proof_raw(&non_mem, non_member);
+        let acc_t = *acc.value();
+        let sn_plus_one = Fr::from(67u64);
+        acc.add_raw(&sn_plus_one);
+        let ((q_prime, y), g2_sn) = acc.blind_non_mem_proof_upd_raw(&blinded, &acc_t, &sn_plus_one);
+        assert!(acc.ver_blind_non_mem_proof_upd_raw(&acc_t, &blinded, &(q_prime, y), &g2_sn));
+        let bad_q_prime = (q_prime.into_group() + g1).into_affine();
+        assert!(!acc.ver_blind_non_mem_proof_upd_raw(&acc_t, &blinded, &(bad_q_prime, y), &g2_sn));
+        let bad_g2_sn = (g2_sn.into_group() + acc.group.crs_g2[0]).into_affine();
+        assert!(!acc.ver_blind_non_mem_proof_upd_raw(&acc_t, &blinded, &(q_prime, y), &bad_g2_sn));
+    }
+
+    #[test]
+    fn add_batch_raw_matches_sequential_add() {
+        use ark_bls12_381::Fr;
+        use ark_std::test_rng;
+        let elements: Vec<Fr> = (1u64..=20).map(Fr::from).collect();
+        let mut seq = BilinearAccumulator::<Bls12_381>::setup(&mut test_rng(), 32);
+        for e in &elements {
+            seq.add_raw(e);
+        }
+        let mut batch = BilinearAccumulator::<Bls12_381>::setup(&mut test_rng(), 32);
+        batch.add_raw(&elements[0]);
+        let mut input = elements.clone();
+        input.push(elements[3]);
+        assert_eq!(batch.add_batch_raw(&input), elements.len() - 1);
+        assert_eq!(batch.value(), seq.value());
+        assert_eq!(batch.poly, seq.poly);
+        assert_eq!(batch.add_batch_raw(&elements), 0);
+        let proof = batch.mem_proof_create_raw(elements[7]).unwrap();
+        assert!(batch.mem_ver_raw(&proof, elements[7]));
+    }
+
+    #[test]
+    fn blind_mem_proof_from_shifts_matches_direct() {
+        use ark_bls12_381::Fr;
+        use ark_std::test_rng;
+        let mut acc = BilinearAccumulator::<Bls12_381>::setup(&mut test_rng(), 32);
+        let elements: Vec<Fr> = (1u64..=6).map(Fr::from).collect();
+        acc.add_batch_raw(&elements);
+        let member = elements[2];
+        let (q, _) = BilinearAccumulator::<Bls12_381>::syn_div(&acc.poly, &member);
+        let pi = acc.mem_proof_create_raw(member).unwrap().pi;
+        let k = 5;
+        let shifts = acc.shift_com(&acc.poly, k);
+
+        let direct = acc.blind_mem_proof_raw(&mut test_rng(), &q, k).unwrap();
+        let derived = BilinearAccumulator::<Bls12_381>::blind_mem_proof_from_shifts_raw(
+            &mut test_rng(),
+            &pi,
+            &member,
+            &shifts,
+            k,
+        )
+        .unwrap();
+        assert_eq!(derived, direct);
+        assert!(
+            BilinearAccumulator::<Bls12_381>::blind_mem_proof_from_shifts_raw(
+                &mut test_rng(),
+                &pi,
+                &member,
+                &shifts[..k - 1],
+                k,
+            )
+            .is_none()
         );
     }
 }
