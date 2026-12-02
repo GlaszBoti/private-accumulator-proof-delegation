@@ -158,25 +158,17 @@ mod rsa_serde {
     #[test]
     fn nizk_aux_json_roundtrip() {
         let aux = RsaNizkAux {
-            pi1: RsaDleqProof {
+            pi: RsaDleqProof {
                 q1: BigUint::from(1u32),
                 q2: BigUint::from(2u32),
                 q3: BigUint::from(3u32),
                 a: BigUint::from(4u32),
                 r: BigUint::from(5u32),
             },
-            pi2: RsaDleqProof {
-                q1: BigUint::from(6u32),
-                q2: BigUint::from(7u32),
-                q3: BigUint::from(8u32),
-                a: BigUint::from(9u32),
-                r: BigUint::from(10u32),
-            },
         };
         let json = serde_json::to_string(&aux).expect("serialize");
         let aux2: RsaNizkAux = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(aux2.pi1.q1, aux.pi1.q1);
-        assert_eq!(aux2.pi2.r, aux.pi2.r);
+        assert_eq!(aux2, aux);
     }
 
     #[test]

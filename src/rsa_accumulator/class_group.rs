@@ -19,7 +19,7 @@ type ClassGroupProof = (
     ClassGroupElement,
     ClassGroupExponent,
 );
-type ClassGroupAux = (ClassGroupProof, ClassGroupProof);
+type ClassGroupAux = ClassGroupProof;
 
 fn class_exp_to_num(exp: &ClassGroupExponent) -> BigInt {
     exp.0.clone()
@@ -133,7 +133,7 @@ impl RsaAccumulator<ClassGroup> {
         let b = self.group.exp(&g, &delta_exp);
 
         let nizk = NIZK::setup(&self.group);
-        let pi1 = nizk.prove_dleq_with_commitment(
+        let pi = nizk.prove_dleq_with_commitment(
             blinded_proof,
             &a,
             acc_t,
@@ -141,9 +141,8 @@ impl RsaAccumulator<ClassGroup> {
             &delta_exp,
             b.clone(),
         );
-        let pi2 = nizk.prove_dleq_with_commitment(&g, &b, blinded_proof, &a, &delta_exp, b.clone());
 
-        Ok(((a, b), (pi1, pi2), self.acc.clone()))
+        Ok(((a, b), pi, self.acc.clone()))
     }
 
     pub fn ver_blind_mem_proof_upd_raw(
@@ -153,18 +152,12 @@ impl RsaAccumulator<ClassGroup> {
         upd_blinded_proof: &(ClassGroupElement, ClassGroupElement),
         aux: &ClassGroupAux,
     ) -> bool {
-        let pi1 = &aux.0;
-        let pi2 = &aux.1;
-
         let a = &upd_blinded_proof.0;
         let b = &upd_blinded_proof.1;
         let nizk = NIZK::setup(&self.group);
         let acc_t_prime = &self.acc;
-        let g = self.group.g();
 
-        let d1 = nizk.verify_dleq(blinded_proof, a, acc_t, acc_t_prime, pi1);
-        let d2 = nizk.verify_dleq(&g, b, blinded_proof, a, pi2);
-        d1 && d2
+        aux.3 == *b && nizk.verify_dleq(blinded_proof, a, acc_t, acc_t_prime, aux)
     }
 
     pub fn blind_non_mem_proof_raw(
@@ -198,6 +191,34 @@ impl RsaAccumulator<ClassGroup> {
         }
 
         Ok((a, class_group_signed_exp(&self.group, &self.group.g(), &b)))
+    }
+
+    pub fn blind_non_mem_proof_upd_incremental_raw(
+        &self,
+        acc_t: &ClassGroupElement,
+        blinded_non_mem_proof: &ClassGroupExponent,
+        upd_blinded_non_mem_proof: &(BigInt, ClassGroupElement),
+        delta: &BigInt,
+    ) -> AccumulatorResult<(BigInt, ClassGroupElement)> {
+        let blinded_int = class_exp_to_num(blinded_non_mem_proof);
+        let ExtendedGcd {
+            gcd,
+            x: alpha,
+            y: beta,
+        } = Integer::extended_gcd(delta, &blinded_int);
+        if gcd != BigInt::one() {
+            return Err(AccumulatorError::NotCoprime);
+        }
+
+        let (a, b) = upd_blinded_non_mem_proof;
+        let (s, a_new) = (a * &alpha).div_mod_floor(&blinded_int);
+        let b_new = self.group.mul(
+            &self
+                .group
+                .mul(b, &class_group_signed_exp(&self.group, acc_t, &(a * &beta))),
+            &class_group_signed_exp(&self.group, &self.acc, &s),
+        );
+        Ok((a_new, b_new))
     }
 
     pub fn ver_blind_non_mem_proof_upd_raw(
@@ -485,6 +506,37 @@ mod tests {
     }
 
     #[test]
+    fn test_ver_blind_mem_proof_upd_rejects_tampering() {
+        let mut acc = RsaAccumulator::<ClassGroup>::setup_trapdoorless();
+        let ep = acc.add_raw(&200003u32);
+        let acc_t = acc.acc.clone();
+        let proof = acc.mem_proof_create_raw(&ep).unwrap();
+        let blinded_proof = acc.blind_mem_proof_raw(&proof).0;
+        let delta = [65537u32, 100003u32]
+            .iter()
+            .map(|e| acc.add_raw(e))
+            .fold(ClassGroup::exp_id(), |prod, e| {
+                ClassGroup::exp_mul(&prod, &e)
+            })
+            .0;
+        let ((a, b), pi, _) = acc
+            .blind_mem_proof_upd_raw(&acc_t, &blinded_proof, &delta)
+            .unwrap();
+        let g = acc.group.g();
+        let ver = |a: &ClassGroupElement, b: &ClassGroupElement, pi: &ClassGroupAux| {
+            acc.ver_blind_mem_proof_upd_raw(&acc_t, &blinded_proof, &(a.clone(), b.clone()), pi)
+        };
+        assert!(ver(&a, &b, &pi));
+
+        let bad_b = acc.group.mul(&b, &g);
+        assert!(!ver(&a, &bad_b, &pi));
+        let mut pi_bad_b = pi.clone();
+        pi_bad_b.3 = bad_b.clone();
+        assert!(!ver(&a, &bad_b, &pi_bad_b));
+        assert!(!ver(&acc.group.mul(&a, &g), &b, &pi));
+    }
+
+    #[test]
     fn test_blind_unblind_non_mem() {
         let mut acc = RsaAccumulator::<ClassGroup>::setup_trapdoorless();
 
@@ -535,5 +587,36 @@ mod tests {
             acc.ver_blind_non_mem_proof_upd_raw(&acc_t_prime, &blinded_proof.0, &upd_blind_proof),
             "Couldnt verify"
         );
+    }
+
+    #[test]
+    fn test_blind_non_mem_proof_upd_incremental() {
+        let mut acc = RsaAccumulator::<ClassGroup>::setup_trapdoorless();
+        for i in 2..5 {
+            acc.add_raw(&i);
+        }
+        let non_member = hash_input(&acc, 200003u32);
+        let (blinded, st) = acc.blind_non_mem_proof_raw(&non_member);
+        let full = acc.calculate_product_unreduced();
+        let witness = acc.blind_non_mem_proof_upd_raw(&blinded, &full).unwrap();
+
+        let acc_t = acc.acc.clone();
+        let delta = [65537u32, 100003u32]
+            .iter()
+            .map(|e| acc.add_raw(e))
+            .fold(ClassGroup::exp_id(), |prod, e| {
+                ClassGroup::exp_mul(&prod, &e)
+            })
+            .0;
+        let witness = acc
+            .blind_non_mem_proof_upd_incremental_raw(&acc_t, &blinded, &witness, &delta)
+            .unwrap();
+        assert!(acc.ver_blind_non_mem_proof_upd_raw(&acc.acc, &blinded, &witness));
+
+        let proof = acc.unblind_non_mem_proof_raw(&st, &witness);
+        assert!(acc.non_mem_ver_raw(&proof, &non_member));
+        assert!(acc
+            .blind_non_mem_proof_upd_incremental_raw(&acc.acc, &blinded, &witness, &non_member.0)
+            .is_err());
     }
 }

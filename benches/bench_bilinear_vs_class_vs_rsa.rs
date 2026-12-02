@@ -101,7 +101,7 @@ fn benchmark_bilinear_vs_class_vs_rsa_trapdoorless(c: &mut Criterion) {
 
         let mut rng = test_rng();
         let mut base_acc_bilinear =
-            BilinearAccumulator::<Bls12_381>::setup(&mut rng, BASE_SIZE + max_k + 8);
+            BilinearAccumulator::<Bls12_381>::setup_trapdoorless(&mut rng, BASE_SIZE + max_k + 8);
         let base_elements_bilinear: Vec<Fr> = (1u64..=(BASE_SIZE as u64)).map(Fr::from).collect();
         let update_elements_bilinear: Vec<Fr> = ((BASE_SIZE as u64) + 1
             ..=((BASE_SIZE + max_k) as u64))
@@ -110,6 +110,13 @@ fn benchmark_bilinear_vs_class_vs_rsa_trapdoorless(c: &mut Criterion) {
         base_acc_bilinear.add_raw(&element_bilinear);
         for element in &base_elements_bilinear {
             base_acc_bilinear.add_raw(element);
+        }
+
+        let mut base_acc_bilinear_td =
+            BilinearAccumulator::<Bls12_381>::setup(&mut rng, BASE_SIZE + max_k + 8);
+        base_acc_bilinear_td.add_raw(&element_bilinear);
+        for element in &base_elements_bilinear {
+            base_acc_bilinear_td.add_raw(element);
         }
 
         let rsa_acc_t = base_acc_rsa.acc.clone();
@@ -147,10 +154,17 @@ fn benchmark_bilinear_vs_class_vs_rsa_trapdoorless(c: &mut Criterion) {
         }
         let (bilinear_q, _) = syn_div_fr(&s_poly_base, &element_bilinear);
 
+        let bilinear_td_acc_t = *base_acc_bilinear_td.value();
+        let (bilinear_td_crs_prime, _r) = base_acc_bilinear_td
+            .blind_mem_proof_raw(&mut rng, &bilinear_q, 0)
+            .expect("bilinear trapdoored blind membership proof");
+        let bilinear_td_pi_blinded = bilinear_td_crs_prime[0];
+
         let mut running_rsa = base_acc_rsa.clone();
         let mut running_rsa_td = base_acc_rsa_td.clone();
         let mut running_class = base_acc_class.clone();
         let mut running_bilinear = base_acc_bilinear.clone();
+        let mut running_bilinear_td = base_acc_bilinear_td.clone();
 
         let mut update_exps_rsa: Vec<BigUint> = Vec::with_capacity(max_k);
         let mut update_exps_rsa_td: Vec<BigUint> = Vec::with_capacity(max_k);
@@ -164,6 +178,7 @@ fn benchmark_bilinear_vs_class_vs_rsa_trapdoorless(c: &mut Criterion) {
                 update_exps_rsa_td.push(running_rsa_td.add_raw(&update_inputs_rsa_td[i]));
                 update_exps_class.push(running_class.add_raw(&update_inputs_class[i]));
                 running_bilinear.add_raw(&update_elements_bilinear[i]);
+                running_bilinear_td.add_raw(&update_elements_bilinear[i]);
             }
             prev_k = k;
 
@@ -171,6 +186,7 @@ fn benchmark_bilinear_vs_class_vs_rsa_trapdoorless(c: &mut Criterion) {
             let rsa_td_upd_acc = running_rsa_td.clone();
             let class_upd_acc = running_class.clone();
             let bilinear_upd_acc = running_bilinear.clone();
+            let bilinear_td_upd_acc = running_bilinear_td.clone();
 
             let rsa_upd_delta = rsa_update_delta(&rsa_upd_acc, &update_exps_rsa);
             let rsa_td_upd_delta = rsa_update_delta(&rsa_td_upd_acc, &update_exps_rsa_td);
@@ -343,6 +359,22 @@ fn benchmark_bilinear_vs_class_vs_rsa_trapdoorless(c: &mut Criterion) {
                             black_box(&bilinear_crs_prime),
                             black_box(&bilinear_q_star),
                             black_box(&bilinear_powers_acc_t),
+                        ));
+                    });
+                },
+            );
+
+            group.bench_with_input(
+                BenchmarkId::new("bilinear_trapdoored_mem_blind_proof_upd", k),
+                &k,
+                |b, &_n| {
+                    b.iter(|| {
+                        black_box(bilinear_td_upd_acc.blind_mem_proof_upd_raw(
+                            black_box(&bilinear_td_pi_blinded),
+                            black_box(&bilinear_td_acc_t),
+                            black_box(&bilinear_td_crs_prime),
+                            black_box(&bilinear_q_star),
+                            &[],
                         ));
                     });
                 },

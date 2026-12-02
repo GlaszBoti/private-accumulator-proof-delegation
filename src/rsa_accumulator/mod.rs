@@ -48,13 +48,12 @@ pub struct RsaDleqProof {
 
 /// Auxiliary NIZK data accompanying an updated blinded membership proof.
 ///
-/// Contains two DLEQ proofs: `pi1` witnesses the accumulator update and
-/// `pi2` witnesses the blinded proof update.
+/// A single DLEQ proof that the same `delta` takes the blinded proof to `a`,
+/// `acc_t` to `acc_t'`, and `g` to `b` (its commitment `pi.a` must equal `b`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RsaNizkAux {
-    pub pi1: RsaDleqProof,
-    pub pi2: RsaDleqProof,
+    pub pi: RsaDleqProof,
 }
 
 /// An updated blinded membership witness `(a, b)` together with its NIZK
@@ -74,10 +73,7 @@ pub struct RsaUpdatedBlindedNonMembershipProof {
     pub b: BigUint,
 }
 
-pub(super) type Aux = (
-    (BigUint, BigUint, BigUint, BigUint, BigUint),
-    (BigUint, BigUint, BigUint, BigUint, BigUint),
-);
+pub(super) type Aux = (BigUint, BigUint, BigUint, BigUint, BigUint);
 pub(super) type UpdatedBlindProof = ((BigUint, BigUint), Aux, BigUint);
 
 impl RsaMembershipProof {
@@ -134,12 +130,11 @@ impl RsaDleqProof {
 impl RsaNizkAux {
     pub fn from_raw(t: Aux) -> Self {
         Self {
-            pi1: RsaDleqProof::from_raw(t.0),
-            pi2: RsaDleqProof::from_raw(t.1),
+            pi: RsaDleqProof::from_raw(t),
         }
     }
     pub fn into_raw(self) -> Aux {
-        (self.pi1.into_raw(), self.pi2.into_raw())
+        self.pi.into_raw()
     }
 }
 
@@ -174,7 +169,7 @@ impl<G: Group> RsaAccumulator<G> {
         let x_prime = self.group.hash_to_prime(x_str.as_bytes());
 
         if self.set.insert(x_prime.clone()) {
-            self.acc = self.group.exp(&self.acc, &x_prime);
+            self.acc = self.group.exp_with_trapdoor(&self.acc, &x_prime);
         }
 
         x_prime

@@ -140,7 +140,7 @@ fn benchmark_o1_membership_ops(c: &mut Criterion) {
 
     let mut bilinear_acc_mem = {
         let mut rng = test_rng();
-        BilinearAccumulator::<Bls12_381>::setup(&mut rng, 64)
+        BilinearAccumulator::<Bls12_381>::setup_trapdoorless(&mut rng, 64)
     };
     bilinear_acc_mem.add_raw(&member);
     for x in other_roots {

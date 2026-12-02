@@ -1,6 +1,7 @@
 use crate::traits::Group;
 use glass_pumpkin::{prime, safe_prime};
 use num_bigint::{BigInt, BigUint, RandBigInt};
+use num_integer::Integer;
 use num_traits::{One, Zero};
 use sha2::{Digest, Sha256};
 
@@ -25,11 +26,58 @@ pub struct RsaGroup {
     pub n: BigUint,
     pub g: BigUint,
     order: Option<BigUint>,
+    crt: Option<Crt>,
+}
+
+#[derive(Clone, Debug)]
+struct Crt {
+    p: BigUint,
+    q: BigUint,
+    /// `q^{-1} mod p`
+    q_inv: BigUint,
+}
+
+impl Crt {
+    fn from_order(n: &BigUint, order: &BigUint) -> Option<Self> {
+        if order >= n {
+            return None;
+        }
+        let sum = n - order + 1u32;
+        let sum_sq = &sum * &sum;
+        let four_n = n << 2u32;
+        if sum_sq < four_n {
+            return None;
+        }
+        let disc = sum_sq - four_n;
+        let root = disc.sqrt();
+        if &root * &root != disc || (&sum + &root).is_odd() {
+            return None;
+        }
+        let p = (&sum + &root) >> 1u32;
+        let q = (&sum - &root) >> 1u32;
+        if q <= BigUint::one() || &p * &q != *n {
+            return None;
+        }
+        let q_inv = q.modinv(&p)?;
+        Some(Self { p, q, q_inv })
+    }
+
+    fn exp(&self, base: &BigUint, exponent: &BigUint) -> BigUint {
+        let half = |m: &BigUint| {
+            let e = ((exponent - 1u32) % (m - 1u32)) + 1u32;
+            (base % m).modpow(&e, m)
+        };
+        let x_p = half(&self.p);
+        let x_q = half(&self.q);
+        let h = (&self.q_inv * (&x_p + &self.p - (&x_q % &self.p))) % &self.p;
+        x_q + h * &self.q
+    }
 }
 
 impl RsaGroup {
     pub fn new(n: BigUint, g: BigUint, order: Option<BigUint>) -> Self {
-        Self { n, g, order }
+        let crt = order.as_ref().and_then(|o| Crt::from_order(&n, o));
+        Self { n, g, order, crt }
     }
 }
 
@@ -37,6 +85,11 @@ impl Drop for RsaGroup {
     fn drop(&mut self) {
         if let Some(o) = self.order.as_mut() {
             *o = BigUint::zero();
+        }
+        if let Some(c) = self.crt.as_mut() {
+            c.p = BigUint::zero();
+            c.q = BigUint::zero();
+            c.q_inv = BigUint::zero();
         }
     }
 }
@@ -60,11 +113,7 @@ impl Group for RsaGroup {
         let h = rng.gen_biguint_range(&BigUint::one(), &n);
         let g = (&h * &h) % &n;
 
-        RsaGroup {
-            n,
-            g,
-            order: Some(order),
-        }
+        RsaGroup::new(n, g, Some(order))
     }
 
     fn g(&self) -> Self::Element {
@@ -85,6 +134,13 @@ impl Group for RsaGroup {
 
     fn exp(&self, base: &Self::Element, exponent: &Self::Exponent) -> Self::Element {
         base.modpow(exponent, &self.n)
+    }
+
+    fn exp_with_trapdoor(&self, base: &Self::Element, exponent: &Self::Exponent) -> Self::Element {
+        match &self.crt {
+            Some(crt) if !exponent.is_zero() => crt.exp(base, exponent),
+            _ => self.exp(base, exponent),
+        }
     }
 
     fn exp_id() -> Self::Exponent {
@@ -165,11 +221,11 @@ impl RsaGroup {
         let h = rng.gen_biguint_range(&BigUint::one(), &n);
         let g = (&h * &h) % &n;
 
-        RsaGroup { n, g, order: None }
+        RsaGroup::new(n, g, None)
     }
 
     pub fn from_modulus(n: BigUint, g: BigUint) -> Self {
-        RsaGroup { n, g, order: None }
+        RsaGroup::new(n, g, None)
     }
 
     pub fn mode(&self) -> TrapdoorMode {
@@ -189,6 +245,7 @@ impl RsaGroup {
     }
 
     pub fn set_order(&mut self, order: Option<BigUint>) {
+        self.crt = order.as_ref().and_then(|o| Crt::from_order(&self.n, o));
         self.order = order;
     }
 
@@ -204,5 +261,48 @@ impl RsaGroup {
             let abs_exp = (-exponent).to_biguint().unwrap();
             base_inv.modpow(&abs_exp, &self.n)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crt_exp_matches_modpow_exhaustively_on_small_modulus() {
+        let group = RsaGroup::new(
+            BigUint::from(61u32 * 53),
+            BigUint::from(2u32),
+            Some(BigUint::from(60u32 * 52)),
+        );
+        assert!(group.crt.is_some());
+        for base in 0u32..(61 * 53 + 5) {
+            let base = BigUint::from(base);
+            for e in [0u32, 1, 2, 59, 60, 61, 120, 3120, 3121, 65537] {
+                let e = BigUint::from(e);
+                assert_eq!(group.exp_with_trapdoor(&base, &e), group.exp(&base, &e));
+            }
+        }
+    }
+
+    #[test]
+    fn crt_exp_matches_modpow_on_random_inputs() {
+        let group = RsaGroup::setup();
+        assert!(group.crt.is_some());
+        let mut rng = rand::thread_rng();
+        for bits in [1u64, 64, 256, 4096] {
+            let base = rng.gen_biguint_below(&group.n);
+            let e = rng.gen_biguint(bits);
+            assert_eq!(group.exp_with_trapdoor(&base, &e), group.exp(&base, &e));
+        }
+    }
+
+    #[test]
+    fn crt_disabled_for_inconsistent_order() {
+        let pp = BigUint::from(12345u32);
+        assert!(RsaGroup::new(pp.clone(), pp.clone(), Some(pp))
+            .crt
+            .is_none());
+        assert!(RsaGroup::setup_trapdoorless().crt.is_none());
     }
 }
