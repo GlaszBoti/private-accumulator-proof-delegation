@@ -83,7 +83,8 @@ fn prepare_bilinear_mem_context(batch_size: usize) -> BilinearMemContext {
     assert!(batch_size > 0, "batch_size must be positive");
 
     let mut rng = test_rng();
-    let mut acc = BilinearAccumulator::<Bls12_381>::setup(&mut rng, (batch_size * 4) + 64);
+    let mut acc =
+        BilinearAccumulator::<Bls12_381>::setup_trapdoorless(&mut rng, (batch_size * 4) + 64);
 
     let member = Fr::from(MEMBER);
     acc.add_raw(&member);

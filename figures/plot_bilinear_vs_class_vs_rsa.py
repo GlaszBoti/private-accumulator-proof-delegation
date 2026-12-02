@@ -47,7 +47,13 @@ FAMILIES = [
                 "o",
             ),
             ("class_mem_blind_proof_upd", "Class group", "#d62728", "s"),
-            ("bilinear_mem_blind_proof_upd", "Bilinear", "#2ca02c", "D"),
+            ("bilinear_mem_blind_proof_upd", "Bilinear trapdoorless", "#2ca02c", "D"),
+            (
+                "bilinear_trapdoored_mem_blind_proof_upd",
+                "Bilinear trapdoored",
+                "#9467bd",
+                "v",
+            ),
         ],
     ),
     (
@@ -79,9 +85,18 @@ FAMILIES = [
             ),
             (
                 ("bilinear_mem_blind_proof_upd", "bilinear_mem_proof_create"),
-                "Bilinear",
+                "Bilinear trapdoorless",
                 "#2ca02c",
                 "D",
+            ),
+            (
+                (
+                    "bilinear_trapdoored_mem_blind_proof_upd",
+                    "bilinear_mem_proof_create",
+                ),
+                "Bilinear trapdoored",
+                "#9467bd",
+                "v",
             ),
         ],
     ),

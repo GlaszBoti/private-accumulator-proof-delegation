@@ -1,8 +1,6 @@
 use crate::traits::Group;
-use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
-use ark_ff::{One, PrimeField};
-use ark_poly::univariate::DensePolynomial;
-use ark_poly_commit::kzg10::KZG10;
+use ark_ec::{pairing::Pairing, scalar_mul::fixed_base::FixedBase, AffineRepr, CurveGroup};
+use ark_ff::{One, PrimeField, UniformRand};
 use ark_std::rand::Rng;
 use sha2::{Digest, Sha256};
 
@@ -10,16 +8,40 @@ use sha2::{Digest, Sha256};
 pub struct BilinearG1<E: Pairing> {
     pub crs_g1: Vec<E::G1Affine>,
     pub crs_g2: Vec<E::G2Affine>,
+    tau: Option<E::ScalarField>,
 }
 
 impl<E: Pairing> BilinearG1<E> {
     pub fn new<R: Rng>(rng: &mut R, max_elements: usize) -> Self {
-        let pp = KZG10::<E, DensePolynomial<E::ScalarField>>::setup(max_elements, false, rng)
-            .expect("KZG setup failed");
+        let tau = E::ScalarField::rand(rng);
+        let g = E::G1::rand(rng);
+        let h = E::G2::rand(rng);
+
+        let powers_of_tau: Vec<E::ScalarField> =
+            std::iter::successors(Some(E::ScalarField::one()), |p| Some(*p * tau))
+                .take(max_elements + 1)
+                .collect();
+        let scalar_bits = E::ScalarField::MODULUS_BIT_SIZE as usize;
+        let window = FixedBase::get_mul_window_size(powers_of_tau.len());
+        let table = FixedBase::get_window_table(scalar_bits, window, g);
+        let crs_g1 = FixedBase::msm::<E::G1>(scalar_bits, window, &table, &powers_of_tau);
+
         Self {
-            crs_g1: pp.powers_of_g.to_vec(),
-            crs_g2: vec![pp.h, pp.beta_h],
+            crs_g1: E::G1::normalize_batch(&crs_g1),
+            crs_g2: vec![h.into_affine(), (h * tau).into_affine()],
+            tau: Some(tau),
         }
+    }
+
+    pub fn new_trapdoorless<R: Rng>(rng: &mut R, max_elements: usize) -> Self {
+        Self {
+            tau: None,
+            ..Self::new(rng, max_elements)
+        }
+    }
+
+    pub fn tau(&self) -> Option<&E::ScalarField> {
+        self.tau.as_ref()
     }
 }
 

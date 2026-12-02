@@ -1,6 +1,6 @@
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::{Field, One, PrimeField, UniformRand, Zero};
-use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial};
+use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial, Polynomial};
 use ark_poly_commit::kzg10::{Powers, KZG10};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::rand::Rng;
@@ -44,13 +44,19 @@ pub struct UpdatedBlindedMembershipBundle<E: Pairing> {
     pub q_star: DensePolynomial<E::ScalarField>,
 }
 
-pub type MembershipUpdateAux<E> = (
-    <E as Pairing>::G1Affine,
-    <E as Pairing>::G1Affine,
-    <E as Pairing>::G1Affine,
-    <E as Pairing>::ScalarField,
-    <E as Pairing>::G1Affine,
-);
+#[derive(Clone, Debug, PartialEq)]
+pub enum MembershipUpdateAux<E: Pairing> {
+    PoeEq(
+        (
+            E::G1Affine,
+            E::G1Affine,
+            E::G1Affine,
+            E::ScalarField,
+            E::G1Affine,
+        ),
+    ),
+    Dleq((E::ScalarField, E::ScalarField)),
+}
 
 #[derive(Clone, Debug)]
 pub struct BlindedNonMembershipBundle<E: Pairing> {
@@ -90,6 +96,10 @@ impl<E: Pairing> BilinearAccumulator<E> {
             poly,
             elements: HashSet::new(),
         }
+    }
+
+    pub fn setup_trapdoorless<R: Rng>(rng: &mut R, max_elements: usize) -> BilinearAccumulator<E> {
+        Self::new(BilinearG1::<E>::new_trapdoorless(rng, max_elements))
     }
 
     pub fn value(&self) -> &E::G1Affine {
@@ -218,20 +228,19 @@ impl<E: Pairing> BilinearAccumulator<E> {
         crs_prime: &[E::G1Affine],
         q_star: &DensePolynomial<E::ScalarField>,
         powers_acc_t: &[E::G1Affine],
-    ) -> (
-        E::G1Affine,
-        (
-            E::G1Affine,
-            E::G1Affine,
-            E::G1Affine,
-            E::ScalarField,
-            E::G1Affine,
-        ),
-    )
+    ) -> (E::G1Affine, MembershipUpdateAux<E>)
     where
         E::ScalarField: PrimeField,
     {
         let acc_t_prime = self.acc;
+
+        if let Some(tau) = self.group.tau() {
+            let delta = q_star.evaluate(tau);
+            let pi_prime = (*pi * delta).into_affine();
+            let dleq_proof =
+                nizk::BilinearNIZK::prove_dleq::<E>(pi, &pi_prime, acc_t, &acc_t_prime, &delta);
+            return (pi_prime, MembershipUpdateAux::Dleq(dleq_proof));
+        }
 
         let pi_prime = self.kzg_com(Some(crs_prime), q_star);
 
@@ -270,7 +279,7 @@ impl<E: Pairing> BilinearAccumulator<E> {
         )
         .expect("PoEEq proof creation failed");
 
-        (pi_prime, poe_eq_proof)
+        (pi_prime, MembershipUpdateAux::PoeEq(poe_eq_proof))
     }
 
     pub fn shift_com(
@@ -294,13 +303,7 @@ impl<E: Pairing> BilinearAccumulator<E> {
         pi_prime: &E::G1Affine,
         acc_t: &E::G1Affine,
         delta: &DensePolynomial<E::ScalarField>,
-        poe_eq_proof: &(
-            E::G1Affine,
-            E::G1Affine,
-            E::G1Affine,
-            E::ScalarField,
-            E::G1Affine,
-        ),
+        aux: &MembershipUpdateAux<E>,
     ) -> bool
     where
         E::ScalarField: PrimeField,
@@ -310,17 +313,22 @@ impl<E: Pairing> BilinearAccumulator<E> {
         let g2 = &self.group.crs_g2[0];
         let g2_s = &self.group.crs_g2[1];
 
-        nizk::BilinearNIZK::verify_poe_eq::<E>(
-            g1,
-            acc_t,
-            acc_t_prime,
-            pi,
-            pi_prime,
-            g2,
-            g2_s,
-            delta,
-            poe_eq_proof,
-        )
+        match aux {
+            MembershipUpdateAux::PoeEq(poe_eq_proof) => nizk::BilinearNIZK::verify_poe_eq::<E>(
+                g1,
+                acc_t,
+                acc_t_prime,
+                pi,
+                pi_prime,
+                g2,
+                g2_s,
+                delta,
+                poe_eq_proof,
+            ),
+            MembershipUpdateAux::Dleq(dleq_proof) => {
+                nizk::BilinearNIZK::verify_dleq::<E>(pi, pi_prime, acc_t, acc_t_prime, dleq_proof)
+            }
+        }
     }
 
     pub fn unblind_mem_proof_raw(pi_prime: &E::G1Affine, r: &E::ScalarField) -> E::G1Affine {
@@ -577,14 +585,18 @@ where
         proof: &Self::MembershipProof,
     ) -> (Self::BlindedMembershipProof, Self::MembershipBlindingFactor) {
         let mut rng = thread_rng();
-        let k = self
-            .group
-            .crs_g1
-            .len()
-            .saturating_sub(self.poly.coeffs().len());
-        let (crs_prime, r) =
+        let (crs_prime, r) = if self.group.tau().is_some() {
+            let r = E::ScalarField::rand(&mut rng);
+            (vec![(proof.proof.pi * r).into_affine()], r)
+        } else {
+            let k = self
+                .group
+                .crs_g1
+                .len()
+                .saturating_sub(self.poly.coeffs().len());
             BilinearAccumulator::<E>::blind_mem_proof_raw(self, &mut rng, &proof.witness_poly, k)
-                .expect("blind_mem_proof returns Some for any polynomial");
+                .expect("blind_mem_proof returns Some for any polynomial")
+        };
         let pi_blinded = crs_prime[0];
         let bundle = BlindedMembershipBundle {
             pi_blinded,
@@ -608,8 +620,12 @@ where
         for xi in delta {
             Self::mul_by_x_minus_c(&mut q_star, xi);
         }
-        let powers_acc_t = self.shift_com(&blinded_proof.poly_s, q_star.coeffs().len());
-        let (pi_prime, poe_eq_proof) = BilinearAccumulator::<E>::blind_mem_proof_upd_raw(
+        let powers_acc_t = if self.group.tau().is_some() {
+            Vec::new()
+        } else {
+            self.shift_com(&blinded_proof.poly_s, q_star.coeffs().len())
+        };
+        let (pi_prime, aux) = BilinearAccumulator::<E>::blind_mem_proof_upd_raw(
             self,
             &blinded_proof.pi_blinded,
             acc_t,
@@ -619,7 +635,7 @@ where
         );
         Ok((
             UpdatedBlindedMembershipBundle { pi_prime, q_star },
-            poe_eq_proof,
+            aux,
             self.acc,
         ))
     }
@@ -816,7 +832,7 @@ mod tests {
     #[test]
     pub fn test_blind_upd_mem_proof_after_additions() {
         use ark_std::test_rng;
-        let mut acc = BilinearAccumulator::<Bls12_381>::setup(&mut test_rng(), 16);
+        let mut acc = BilinearAccumulator::<Bls12_381>::setup_trapdoorless(&mut test_rng(), 16);
 
         let initial_elements: Vec<ark_bls12_381::Fr> =
             (1u64..=3).map(ark_bls12_381::Fr::from).collect();
@@ -868,6 +884,7 @@ mod tests {
 
         let (pi_prime, poe_eq_proof) =
             acc.blind_mem_proof_upd_raw(&pi_blinded, &acc_t, &crs_prime, &q_star, &powers_acc_t);
+        assert!(matches!(poe_eq_proof, MembershipUpdateAux::PoeEq(_)));
 
         assert!(acc.ver_blind_mem_proof_upd_raw(
             &pi_blinded,
@@ -881,6 +898,46 @@ mod tests {
         let updated_proof = MembershipProof { pi };
 
         assert!(acc.mem_ver_raw(&updated_proof, element));
+    }
+
+    #[test]
+    fn test_blind_upd_mem_proof_with_trapdoor() {
+        use ark_bls12_381::Fr;
+        use ark_std::test_rng;
+        let mut acc = BilinearAccumulator::<Bls12_381>::setup(&mut test_rng(), 16);
+        acc.add_batch_raw(&[Fr::from(1u64), Fr::from(2u64), Fr::from(3u64)]);
+        let element = Fr::from(2u64);
+        let (q, _) = BilinearAccumulator::<Bls12_381>::syn_div(&acc.poly, &element);
+        let (crs_prime, r) = acc.blind_mem_proof_raw(&mut test_rng(), &q, 0).unwrap();
+        let pi_blinded = crs_prime[0];
+        let acc_t = *acc.value();
+
+        let added = [Fr::from(4u64), Fr::from(5u64)];
+        acc.add_batch_raw(&added);
+        let mut q_star = DensePolynomial::from_coefficients_vec(vec![Fr::one()]);
+        for x in &added {
+            BilinearAccumulator::<Bls12_381>::mul_by_x_minus_c(&mut q_star, x);
+        }
+
+        let (pi_prime, aux) =
+            acc.blind_mem_proof_upd_raw(&pi_blinded, &acc_t, &crs_prime, &q_star, &[]);
+        assert!(matches!(aux, MembershipUpdateAux::Dleq(_)));
+        assert!(acc.ver_blind_mem_proof_upd_raw(&pi_blinded, &pi_prime, &acc_t, &q_star, &aux));
+
+        let bad_pi_prime = (pi_prime.into_group() + acc.group.crs_g1[0]).into_affine();
+        assert!(!acc.ver_blind_mem_proof_upd_raw(
+            &pi_blinded,
+            &bad_pi_prime,
+            &acc_t,
+            &q_star,
+            &aux
+        ));
+
+        let pi = BilinearAccumulator::<Bls12_381>::unblind_mem_proof_raw(&pi_prime, &r);
+        assert_eq!(
+            Some(MembershipProof { pi }),
+            acc.mem_proof_create_raw(element)
+        );
     }
 
     #[test]
@@ -1083,51 +1140,59 @@ mod trait_tests {
 
     #[test]
     fn trait_blind_mem_proof_upd_roundtrip() {
-        let group = BilinearG1::<Bls12_381>::new(&mut test_rng(), 32);
-        let mut acc = <BilinearAccumulator<Bls12_381> as Accumulator>::new(group);
-        let initial: Vec<Fr> = (1u64..=3).map(Fr::from).collect();
-        for e in &initial {
-            <BilinearAccumulator<Bls12_381> as Accumulator>::add(&mut acc, e);
-        }
-        let element = initial[1];
-        let proof =
-            <BilinearAccumulator<Bls12_381> as Accumulator>::mem_proof_create(&acc, &element)
-                .expect("mem proof");
+        for group in [
+            BilinearG1::<Bls12_381>::new(&mut test_rng(), 32),
+            BilinearG1::<Bls12_381>::new_trapdoorless(&mut test_rng(), 32),
+        ] {
+            let mut acc = <BilinearAccumulator<Bls12_381> as Accumulator>::new(group);
+            let initial: Vec<Fr> = (1u64..=3).map(Fr::from).collect();
+            for e in &initial {
+                <BilinearAccumulator<Bls12_381> as Accumulator>::add(&mut acc, e);
+            }
+            let element = initial[1];
+            let proof =
+                <BilinearAccumulator<Bls12_381> as Accumulator>::mem_proof_create(&acc, &element)
+                    .expect("mem proof");
 
-        let acc_t = *<BilinearAccumulator<Bls12_381> as Accumulator>::value(&acc);
-        let (blinded, st) =
-            <BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::blind_mem_proof(
-                &acc, &proof,
+            let acc_t = *<BilinearAccumulator<Bls12_381> as Accumulator>::value(&acc);
+            let (blinded, st) =
+                <BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::blind_mem_proof(
+                    &acc, &proof,
+                );
+
+            let added: Vec<Fr> = (4u64..=5).map(Fr::from).collect();
+            for e in &added {
+                <BilinearAccumulator<Bls12_381> as Accumulator>::add(&mut acc, e);
+            }
+            let delta = added.clone();
+
+            let (upd, aux, _new_acc) =
+                <BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::blind_mem_proof_upd(
+                    &acc, &acc_t, &blinded, &delta,
+                )
+                .expect("upd");
+            assert_eq!(
+                matches!(aux, MembershipUpdateAux::Dleq(_)),
+                acc.group.tau().is_some()
             );
+            assert!(<BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::ver_blind_mem_proof_upd(
+                &acc, &acc_t, &blinded, &upd, &aux,
+            ));
 
-        let added: Vec<Fr> = (4u64..=5).map(Fr::from).collect();
-        for e in &added {
-            <BilinearAccumulator<Bls12_381> as Accumulator>::add(&mut acc, e);
+            let unblinded =
+                <BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::unblind_mem_proof(
+                    &acc,
+                    &BlindedMembershipBundle {
+                        pi_blinded: upd.pi_prime,
+                        crs_prime: blinded.crs_prime.clone(),
+                        poly_s: blinded.poly_s.clone(),
+                    },
+                    &st,
+                );
+            assert!(<BilinearAccumulator<Bls12_381> as Accumulator>::mem_ver(
+                &acc, &unblinded, &element,
+            ));
         }
-        let delta = added.clone();
-
-        let (upd, aux, _new_acc) =
-            <BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::blind_mem_proof_upd(
-                &acc, &acc_t, &blinded, &delta,
-            )
-            .expect("upd");
-        assert!(<BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::ver_blind_mem_proof_upd(
-            &acc, &acc_t, &blinded, &upd, &aux,
-        ));
-
-        let unblinded =
-            <BilinearAccumulator<Bls12_381> as PrivatelyDelegatableAccumulator>::unblind_mem_proof(
-                &acc,
-                &BlindedMembershipBundle {
-                    pi_blinded: upd.pi_prime,
-                    crs_prime: blinded.crs_prime.clone(),
-                    poly_s: blinded.poly_s.clone(),
-                },
-                &st,
-            );
-        assert!(<BilinearAccumulator<Bls12_381> as Accumulator>::mem_ver(
-            &acc, &unblinded, &element,
-        ));
     }
 
     #[test]

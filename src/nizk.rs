@@ -2,7 +2,7 @@ use crate::traits::Group;
 #[cfg(feature = "bilinear")]
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 #[cfg(feature = "bilinear")]
-use ark_ff::{One, PrimeField, Zero};
+use ark_ff::{One, PrimeField, UniformRand, Zero};
 #[cfg(feature = "bilinear")]
 use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial};
 #[cfg(feature = "bilinear")]
@@ -156,6 +156,7 @@ pub struct BilinearNIZK;
 #[cfg(feature = "bilinear")]
 impl BilinearNIZK {
     const FS_DST: &'static [u8] = b"PADP-v1/poe-eq-sigma-g1/fs-challenge";
+    const DLEQ_DST: &'static [u8] = b"PADP-v1/dleq-g1/fs-challenge";
 
     fn fs<E: Pairing>(
         g: &E::G1Affine,
@@ -318,6 +319,53 @@ impl BilinearNIZK {
             [g2_s_plus_alpha, *g2],
         )
         .is_zero()
+    }
+
+    pub fn dleq_challenge<E: Pairing>(
+        g: &E::G1Affine,
+        u: &E::G1Affine,
+        h: &E::G1Affine,
+        v: &E::G1Affine,
+        a: &E::G1Affine,
+        b: &E::G1Affine,
+    ) -> E::ScalarField {
+        use ark_serialize::CanonicalSerialize;
+
+        let mut hasher = Sha256::new();
+        hasher.update(Self::DLEQ_DST);
+        for p in [g, u, h, v, a, b] {
+            let mut buf = Vec::with_capacity(p.compressed_size());
+            p.serialize_compressed(&mut buf)
+                .expect("infallible: serializing into Vec");
+            hasher.update((buf.len() as u64).to_le_bytes());
+            hasher.update(&buf);
+        }
+        E::ScalarField::from_le_bytes_mod_order(&hasher.finalize())
+    }
+
+    pub fn prove_dleq<E: Pairing>(
+        g: &E::G1Affine,
+        u: &E::G1Affine,
+        h: &E::G1Affine,
+        v: &E::G1Affine,
+        w: &E::ScalarField,
+    ) -> (E::ScalarField, E::ScalarField) {
+        let k = E::ScalarField::rand(&mut rand::thread_rng());
+        let ab = E::G1::normalize_batch(&[*g * k, *h * k]);
+        let c = Self::dleq_challenge::<E>(g, u, h, v, &ab[0], &ab[1]);
+        (c, k + c * w)
+    }
+
+    pub fn verify_dleq<E: Pairing>(
+        g: &E::G1Affine,
+        u: &E::G1Affine,
+        h: &E::G1Affine,
+        v: &E::G1Affine,
+        proof: &(E::ScalarField, E::ScalarField),
+    ) -> bool {
+        let (c, z) = *proof;
+        let ab = E::G1::normalize_batch(&[*g * z - *u * c, *h * z - *v * c]);
+        Self::dleq_challenge::<E>(g, u, h, v, &ab[0], &ab[1]) == c
     }
 }
 
@@ -654,5 +702,26 @@ mod bilinear_poe_tests {
             proof.3,
             bump(proof.4)
         )));
+    }
+
+    #[test]
+    fn dleq_g1_verifies_and_rejects_tampering() {
+        let (powers, _, _) = build_powers(2);
+        let g = powers.powers_of_g[1];
+        let h = powers.powers_of_g[2];
+        let w = Fr::from(1234567u64);
+        let u = (g * w).into_affine();
+        let v = (h * w).into_affine();
+        let (c, z) = BilinearNIZK::prove_dleq::<Bls12_381>(&g, &u, &h, &v, &w);
+        let verify =
+            |u: &_, v: &_, proof: &_| BilinearNIZK::verify_dleq::<Bls12_381>(&g, u, &h, v, proof);
+        assert!(verify(&u, &v, &(c, z)));
+        assert!(!verify(&u, &v, &(c + Fr::from(1u64), z)));
+        assert!(!verify(&u, &v, &(c, z + Fr::from(1u64))));
+        assert!(!verify(&v, &u, &(c, z)));
+
+        let v_bad = (h * (w + Fr::from(1u64))).into_affine();
+        let bad = BilinearNIZK::prove_dleq::<Bls12_381>(&g, &u, &h, &v_bad, &w);
+        assert!(!verify(&u, &v_bad, &bad));
     }
 }
